@@ -1,0 +1,36 @@
+services:
+  edge-image-cache:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edge-image-cache:1.0.0
+    container_name: edge-image-cache
+    ports:
+      # Host port 8080 -> container port 8000.
+      - "8080:8000"
+    environment:
+      # Single byte budget shared by committed layer files and staging.
+      # 4 MiB is deliberately tight and matches the bundled demo fixtures so
+      # the quota/eviction scenario is deterministic (see docs/DEMO.md).
+      CACHE_QUOTA_BYTES: "4194304"
+      DATA_DIR: /data
+      ENABLE_RESET: "true"        # demo/test helper POST /api/v1/admin/reset
+      SEED_ON_STARTUP: "true"     # generate the built-in local OCI source
+      REGISTRY_BASE_URL: http://127.0.0.1:8000
+    volumes:
+      - edge-cache-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2); sys.exit(0 if r.status==200 else 1)"
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 12
+
+volumes:
+  edge-cache-data:
+    name: edge-cache-data
