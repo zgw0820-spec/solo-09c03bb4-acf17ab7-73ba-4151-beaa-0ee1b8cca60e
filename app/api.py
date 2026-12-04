@@ -4,14 +4,15 @@ Routes (all under ``/api/v1`` except the embedded registry at ``/v2``):
 
 * ``GET  /health``
 * ``GET  /api/v1/source``             built-in local registry description
-* ``GET  /api/v1/images``              currently available (complete) images
-* ``GET  /api/v1/images/{reference}``  one image detail
+* ``GET  /api/v1/images``              currently available (complete) versions
+* ``GET  /api/v1/images/{reference}``  one image detail (tag or digest)
 * ``POST /api/v1/images/pull``         start a pull job (202 + job id)
 * ``GET  /api/v1/pulls`` / ``/pulls/{id}``  pull jobs and progress
 * ``GET  /api/v1/usage``               quota / occupancy accounting
 * ``GET  /api/v1/layers``              layer files with reference counts
 * ``POST /api/v1/pods`` / ``GET ...`` / ``/{id}`` / stop / start / DELETE
-* ``POST /api/v1/admin/reset``        demo/test cache reset
+* ``POST /api/v1/admin/reset``         demo/test cache reset
+* ``POST /api/v1/admin/registry/retag``  simulate an upstream tag re-point
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from .config import Settings
 from .errors import ResetDisabled
 from .pods import PodManager
 from .puller import PullManager
-from .store import CacheStore
+from .registry import RegistrySource
+from .store import CacheStore, ImageRecord
 
 
 class PullRequest(BaseModel):
@@ -55,9 +57,21 @@ class PodCreateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=128)
 
 
-def image_summary(record, pods: PodManager) -> dict[str, Any]:
+class RetagRequest(BaseModel):
+    repo: str = Field(..., min_length=1, max_length=256, examples=["demo-app"])
+    source_ref: str = Field(
+        ..., min_length=1, max_length=256,
+        description="Tag or sha256 digest whose manifest the target gets",
+        examples=["v2"],
+    )
+    target_tag: str = Field(..., min_length=1, max_length=128, examples=["v1"])
+
+
+def image_summary(record: ImageRecord, pods: PodManager, store: CacheStore) -> dict[str, Any]:
+    current_version_key = store.tag_pointer(record.repo, record.tag)
     return {
-        "reference": record.reference,
+        "reference": record.display_reference,
+        "version_key": record.key,
         "repo": record.repo,
         "tag": record.tag,
         "status": "available",
@@ -68,12 +82,39 @@ def image_summary(record, pods: PodManager) -> dict[str, Any]:
         "layers": [layer.to_dict() for layer in record.layers],
         "pulled_at": record.pulled_at,
         "last_used_at": record.last_used_at,
+        # True when this record is the manifest the tag currently resolves to.
+        "tag_current": current_version_key == record.key,
+        "tag_target_version": current_version_key,
         "pods": pods.pods_for_image(record.key),
     }
 
 
+def pod_summary(pod, store: CacheStore) -> dict[str, Any]:
+    body = pod.to_dict()
+    bound = store.get_by_key(pod.image_key) if pod.image_key else None
+    tag_key = f"{bound.repo}:{bound.tag}" if bound else None
+    tag_current = None
+    if bound is not None:
+        tag_current = store.tag_pointer(bound.repo, bound.tag) == bound.key
+    body["bound_image"] = {
+        "version_key": pod.image_key,
+        "manifest_digest": pod.manifest_digest,
+        "reference": bound.display_reference if bound else pod.image,
+        "still_cached": bound is not None,
+        "tag_pointer_current": tag_current,
+        "tag_pointer_version": store.tag_pointer(bound.repo, bound.tag)
+        if bound is not None else None,
+        "tag_key": tag_key,
+    }
+    return body
+
+
 def make_api_router(
-    settings: Settings, store: CacheStore, pods: PodManager, pulls: PullManager
+    settings: Settings,
+    store: CacheStore,
+    pods: PodManager,
+    pulls: PullManager,
+    source: RegistrySource,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["image-cache"])
 
@@ -106,7 +147,8 @@ def make_api_router(
         records = store.list_images()
         return {
             "count": len(records),
-            "images": [image_summary(record, pods) for record in records],
+            "tag_pointers": store.list_tag_pointers(),
+            "images": [image_summary(record, pods, store) for record in records],
         }
 
     @router.get("/images/{image_ref}")
@@ -116,7 +158,7 @@ def make_api_router(
             from .errors import ImageNotFound
 
             raise ImageNotFound(f"image {image_ref!r} is not cached/available")
-        return image_summary(record, pods)
+        return image_summary(record, pods, store)
 
     @router.post("/images/pull", status_code=202)
     async def pull_image(req: PullRequest) -> dict:
@@ -158,7 +200,8 @@ def make_api_router(
             "free_bytes": max(0, quota - used),
             "utilization": round(used / quota, 4) if quota > 0 else None,
             "layer_file_count": len(layer_files),
-            "image_count": len(store.list_images()),
+            "image_version_count": len(store.list_images()),
+            "image_count": len(store.list_tag_pointers()),
             "pod_count": len(pods.list()),
             "active_pull": pulls.active_job_id,
             "accounting": "committed layer blobs + staging parts share quota_bytes",
@@ -173,24 +216,24 @@ def make_api_router(
     @router.post("/pods", status_code=201)
     async def create_pod(req: PodCreateRequest) -> dict:
         pod = pods.create(image=req.image, name=req.name)
-        return pod.to_dict()
+        return pod_summary(pod, store)
 
     @router.get("/pods")
     async def list_pods() -> dict:
         pod_list = pods.list()
-        return {"count": len(pod_list), "pods": [pod.to_dict() for pod in pod_list]}
+        return {"count": len(pod_list), "pods": [pod_summary(pod, store) for pod in pod_list]}
 
     @router.get("/pods/{pod_id}")
     async def get_pod(pod_id: str) -> dict:
-        return pods.get(pod_id).to_dict()
+        return pod_summary(pods.get(pod_id), store)
 
     @router.post("/pods/{pod_id}/stop")
     async def stop_pod(pod_id: str) -> dict:
-        return pods.stop(pod_id).to_dict()
+        return pod_summary(pods.stop(pod_id), store)
 
     @router.post("/pods/{pod_id}/start")
     async def start_pod(pod_id: str) -> dict:
-        return pods.start(pod_id).to_dict()
+        return pod_summary(pods.start(pod_id), store)
 
     @router.delete("/pods/{pod_id}")
     async def delete_pod(pod_id: str) -> dict:
@@ -213,5 +256,20 @@ def make_api_router(
         pods.clear()
         pulls.reset_jobs()
         return {"reset": True, "usage": await usage()}
+
+    @router.post("/admin/registry/retag")
+    async def admin_retag(req: RetagRequest) -> dict:
+        """Simulate an upstream mirror re-pointing a tag at another manifest."""
+        if not settings.enable_reset:
+            raise ResetDisabled(
+                "admin retag is disabled (set ENABLE_RESET=true to enable)"
+            )
+        try:
+            result = source.retag(req.repo, req.source_ref, req.target_tag)
+        except KeyError as exc:
+            from .errors import ImageNotFound
+
+            raise ImageNotFound(str(exc).strip("'")) from exc
+        return {"retag": True, **result}
 
     return router

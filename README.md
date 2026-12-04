@@ -15,7 +15,15 @@
   job 失败并返回 `INSUFFICIENT_SPACE`；
 - **拉取失败自动回滚**：删除本次新提交的层和整个 staging 目录；
   未下齐/失败的镜像状态不是 available，不能启动 Pod；已清退的空闲镜像不找回；
-- **API 查询当前可用镜像、每层引用关系和字节占用**；
+- **API 查询当前可用镜像版本、每层引用关系和字节占用**；
+- **标签改指安全**：镜像记录按 manifest 摘要内容寻址（`repo@sha256:<hex>`），
+  重拉改指标签只新增版本记录并原子切换 `tags.json` 指针，绝不覆盖旧版本；
+  **Pod 在创建时绑定具体版本摘要，停启/服务重启都不换版**，详情可查绑定摘要；
+  重拉期间仍可按标签用旧版建 Pod，新版完整落盘后新建 Pod 才走新版；断传或
+  配额不足时标签指针与旧版本保持不变；旧版本在最后一个引用它的 Pod 删除前
+  不可清退；
+- **升级兼容**：旧数据卷里按 `repo:tag` 存储的镜像记录与无摘要字段的 Pod
+  记录在启动时自动迁移/认领，旧 Pod 沿用升级前本机缓存的同标签清单；
 - **Docker Compose 一键启动**，并附带可运行的演示脚本和逐条 curl 手册
   （`docs/DEMO.md`），覆盖**共享层复用**与**断传清理**。
 
@@ -72,8 +80,9 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 │ <DATA_DIR>/cache/                                            │
 │   blobs/sha256/<hex>   已提交层（内容寻址，共享只存一份）      │
 │   staging/<pull-id>/<hex>.part  下载暂存（与层共用配额）      │
-│   images/<key>.json    完整镜像记录（manifest/层摘要/尺寸）   │
-│   pods.json            模拟 Pod 记录（镜像引用/pin）          │
+│   images/<key>.json    每个 manifest 摘要一条版本记录          │
+│   tags.json            repo:tag -> 版本记录键的可变指针        │
+│   pods.json            模拟 Pod 记录（绑定版本摘要/pin）       │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -92,9 +101,12 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
    - 仍不足 → job 失败 `INSUFFICIENT_SPACE`（不开始下载）。
 5. 缺失层流式写入 staging，边下载边算 sha256；完成后比对摘要与尺寸，
    通过才原子 `os.replace` 进 `blobs/`。
-6. 全部层就绪后写镜像记录，job `succeeded`。此后才能创建 Pod。
+6. 全部层就绪后写**内容寻址的版本记录**（键为 `repo@<manifest-hex>`），
+   再原子更新 `tags.json` 把 `repo:tag` 指向新版本；指针切换前任何按标签
+   的解析都仍命中旧版本，切换后新建 Pod 才使用新版。同一 manifest 已在
+   缓存时重拉零字节短路（job 标 `already_cached`），只校正标签指针。
 7. 任一步失败：删 staging 目录 + 删除本次新提交且无记录引用的层，
-   job `failed` 并带结构化错误码。
+   job `failed` 并带结构化错误码；标签指针与旧版本记录均不改动。
 
 ## API 一览
 
@@ -104,17 +116,18 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 | `GET /` | 服务入口/链接 |
 | `GET /docs` | FastAPI 交互式 Swagger |
 | `GET /api/v1/source` | 内置源信息与种子镜像清单 |
-| `GET /api/v1/images` | 当前可用（完整）镜像列表（含层、大小、使用它的 Pod） |
-| `GET /api/v1/images/{reference}` | 单个镜像详情，如 `/api/v1/images/demo-app:v1` |
-| `POST /api/v1/images/pull` | 发起拉取；body `{"image":"demo-app:v2"}`；可选 `fault`、`fault_after_bytes`、`throttle_bps` |
+| `GET /api/v1/images` | 当前可用（完整）镜像版本列表（含层、大小、使用它的 Pod、`tag_current` 标记与 `tag_pointers` 指针表） |
+| `GET /api/v1/images/{reference}` | 单个镜像版本详情，支持标签（`demo-app:v1`）、摘要（`demo-app@sha256:...`）与版本键（`demo-app@<hex>`） |
+| `POST /api/v1/images/pull` | 发起拉取；body `{"image":"demo-app:v2"}`；可选 `fault`、`fault_after_bytes`、`throttle_bps`；job 返回 `version_key`、`already_cached`、`previous_manifest_digest` |
 | `GET /api/v1/pulls` / `/api/v1/pulls/{id}` | 拉取 job 列表/进度与结果（`reused_layers`、`evictions`、`error`） |
 | `GET /api/v1/usage` | 配额与占用：`quota_bytes/used_bytes/committed_layer_bytes/staging_bytes/free_bytes/utilization` |
 | `GET /api/v1/layers` | 每个层文件的摘要、物理大小、`referenced_by` 镜像 |
-| `POST /api/v1/pods` | 用已缓存镜像创建并启动 Pod：`{"image":"demo-app:v1","name":"web-1"}` |
-| `GET /api/v1/pods` / `/{id}` | Pod 列表/详情 |
-| `POST /api/v1/pods/{id}/stop` / `/start` | 模拟停止/启动 |
-| `DELETE /api/v1/pods/{id}` | 删除 Pod（释放镜像 pin） |
+| `POST /api/v1/pods` | 用已缓存镜像创建并启动 Pod：`{"image":"demo-app:v1","name":"web-1"}`；创建时把标签解析为具体版本并绑定其 manifest 摘要（返回 `image_key`/`manifest_digest`/`bound_image`） |
+| `GET /api/v1/pods` / `/{id}` | Pod 列表/详情，详情含绑定版本摘要、该版本是否仍在缓存、标签指针是否已漂移 |
+| `POST /api/v1/pods/{id}/stop` / `/start` | 模拟停止/启动；只按绑定版本键校验，绝不跟随标签漂移 |
+| `DELETE /api/v1/pods/{id}` | 删除 Pod（释放版本 pin；最后一个引用者删除后旧版本才可被清退） |
 | `POST /api/v1/admin/reset` | 清空缓存/Pod/job（演示与测试用，`ENABLE_RESET` 控制） |
+| `POST /api/v1/admin/registry/retag` | 模拟上游镜像源改指标签：`{"repo":"demo-app","source_ref":"v2","target_tag":"v1"}`（同样受 `ENABLE_RESET` 控制） |
 | `GET /v2/...` | 内置 OCI 只读源（catalog/tags/manifests/blobs，支持 HEAD） |
 
 错误体统一为 `{"error":{"code":..., "message":...}}`：
@@ -157,16 +170,29 @@ curl -X POST localhost:8080/api/v1/images/pull -H 'Content-Type: application/jso
    因此部署必须单 worker（Dockerfile CMD 即单 uvicorn 进程）。
 2. **配额口径**：`used = blobs/sha256 下所有层文件字节 + staging 下所有字节`。
    manifest/config 元数据以 JSON 记录保存，不计入层配额。
-3. **Pod 与 pin**：Pod 记录（无论 `running` 还是 `stopped`）都引用其镜像；
-   只有 `DELETE /pods/{id}` 才释放 pin。停止后仍可 start。
-4. **清退算法**：LRU 贪心 + 层引用计数；本次拉取的全部所需摘要强制保留
-   （即使属于被清退镜像），所以“本次拉取仍要用的共享层”不会被删。
-5. **失败回滚边界**：只删“本次新下载并提交”的层；此前已存在的复用层绝不删。
-   进程重启时启动清扫会清掉遗留 staging，并删除无记录引用的孤儿层 blob。
-6. **镜像可用性**：只有 manifest/config/全部层摘要校验通过并写入记录的镜像才是
-   `available`；失败 job 不产生镜像记录，Pod 接口拒绝其引用。
-7. **清退后不找回**：被清退的空闲镜像从列表消失；需要时重新 pull 即可
-   （共享层若仍被其他镜像引用则本来就在）。
+3. **Pod 与版本 pin**：Pod 创建时把请求标签解析为一个具体版本，记录
+   `image_key`（`repo@<manifest-hex>`）与 `manifest_digest`。之后无论
+   运行/停止、标签改指还是进程重启，Pod 都只认绑定版本；只有
+   `DELETE /pods/{id}` 才释放 pin。Pod 详情的 `bound_image` 给出绑定摘要、
+   版本是否仍在缓存（`still_cached`）以及标签指针是否已漂移
+   （`tag_pointer_current`）。
+4. **标签改指与版本共存**：同一 `repo:tag` 的不同 manifest 各自独立存为
+   版本记录，`tags.json` 只保存当前指针。重拉先落新版本再切指针；重拉
+   进行中按标签建 Pod 仍解析到旧指针版本；同一 manifest 重拉走零字节
+   短路。断传/摘要不符/配额不足导致 job 失败时，指针不切换、旧版本不变。
+5. **清退算法**：候选为不被任何 Pod 绑定的版本记录，按 `last_used_at`
+   LRU 贪心 + 层引用计数；本次拉取的全部所需摘要强制保留（即使属于被
+   清退版本），所以“本次拉取仍要用的共享层”不会被删。被 Pod 绑定的旧
+   版本永不是候选，最后一个引用 Pod 删除后才可清退。
+6. **失败回滚边界**：只删“本次新下载并提交”的层；此前已存在的复用层绝不删。
+   进程重启时启动清扫会清掉遗留 staging，并删除无版本记录引用的孤儿层 blob。
+7. **镜像可用性**：只有 manifest/config/全部层摘要校验通过并写入版本记录的
+   镜像才是 `available`；失败 job 不产生记录，Pod 接口拒绝其引用。
+8. **旧数据卷升级**：键为 `repo:tag` 的旧版镜像记录在启动时重建为
+   `repo@<manifest-hex>` 版本记录并生成 `tags.json`；无 `image_key` 的旧
+   Pod 记录自动认领本机同标签缓存版本的摘要并回写，行为等同于升级前。
+9. **清退后不找回**：被清退的空闲版本从列表消失；需要时重新 pull 即可
+   （共享层若仍被其他版本引用则本来就在）。
 
 ## 自测
 
@@ -180,12 +206,15 @@ PYTHON=/path/to/venv/bin/python ./scripts/selfcheck.sh
 上有 `uv`，会自动创建项目内 `.venv` 并安装 `requirements.txt`；否则提示先
 `pip install -r requirements.txt`。
 
-- `tests/test_unit.py`（8 个用例）：OCI 层确定性摘要、种子共享 base、
+- `tests/test_unit.py`（14 个用例）：OCI 层确定性摘要、种子共享 base、
   配额/清退/引用计数/空间不足、PullManager 全流程（复用、断传回滚、Pod 守卫、
-  4 MiB 下精确清退 `demo-app:v2`、1 字节配额 `INSUFFICIENT_SPACE`）。
-- `tests/selftest.py`：自动在临时目录启动真实 uvicorn（随机端口），跑 40+ 项
-  HTTP 断言（含真实 socket 断传、409 锁竞争、Pod 并发操作、清退结果与磁盘
-  占用），最后运行 `scripts/demo.py` 的 37 项演示断言。
+  4 MiB 下精确清退、1 字节配额 `INSUFFICIENT_SPACE`），标签改指/版本
+  绑定/重启持久化/旧卷迁移/旧版本延后清退四个版本钉选场景，以及标签/版本键/
+  摘要四种引用形式解析。
+- `tests/selftest.py`：自动在临时目录启动真实 uvicorn（随机端口），跑
+  79 项 HTTP 断言（含真实 socket 断传、409 锁竞争、Pod 并发操作、清退结果、
+  标签改指全链路与**同卷进程重启**），最后运行 `scripts/demo.py` 的
+  50 项演示断言。
 
 最近一次自测结果与环境限制见 **[`docs/DELIVERY.md`](docs/DELIVERY.md)**。
 
@@ -197,10 +226,10 @@ app/
   errors.py      领域错误与状态码
   oci.py         OCI 摘要/确定性 tar+gzip 层/manifest/引用解析
   seed.py        6 个演示镜像的种子构建（共享 base、尺寸调优）
-  registry.py    内置 OCI Distribution v2 只读源 + 故障/限速钩子
-  store.py       内容寻址层库、配额核算、镜像记录、LRU 清退
-  pods.py        模拟 Pod 生命周期与镜像 pin
-  puller.py      拉取 job、全局槽、流式校验、清退接入、失败回滚
+  registry.py    内置 OCI Distribution v2 只读源 + 故障/限速钩子 + 改指
+  store.py       内容寻址层库、版本记录/tags 指针、配额核算、LRU 清退
+  pods.py        模拟 Pod 生命周期与不可变版本绑定（含旧卷认领）
+  puller.py      拉取 job、全局槽、流式校验、版本化落盘/切指针、失败回滚
   api.py         /api/v1 路由与 Pydantic 模型
   main.py        create_app 工厂、lifespan、异常处理
 scripts/

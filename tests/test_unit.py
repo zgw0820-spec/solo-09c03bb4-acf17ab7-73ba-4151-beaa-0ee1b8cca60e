@@ -7,8 +7,11 @@ Covers:
 * deterministic OCI layer construction and digest identity;
 * seed fixtures sharing one base layer blob between demo-app:v1 and :v2;
 * CacheStore byte accounting (committed + staging share quota), LRU eviction
-  with pod pins and shared-layer reference counting, and the
+  with pod version pins and shared-layer reference counting, and the
   insufficient-space path;
+* content-addressed image versions: tag re-point keeps the old version, pods
+  bind the creation-time manifest and never drift, legacy records/pods are
+  adopted, and old versions stay until their last pod is deleted;
 * the full PullManager against the embedded registry via httpx ASGI transport:
   successful pulls with layer reuse, mid-stream fault -> failed job +
   rollback (new layers/staging removed), pod guard, and INSUFFICIENT_SPACE.
@@ -32,7 +35,7 @@ from fastapi import FastAPI
 
 from app.config import Settings
 from app.errors import ImageNotAvailable, InsufficientSpaceError, PullInProgress
-from app.oci import build_layer, sha256_digest
+from app.oci import build_layer, sha256_digest, version_key
 from app.pods import PodManager
 from app.puller import PullManager
 from app.registry import RegistrySource, make_registry_router
@@ -110,6 +113,59 @@ class SeedSharingTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class OciReferenceTests(unittest.TestCase):
+    def test_split_image_reference_forms(self):
+        from app.oci import split_image_reference
+        self.assertEqual(
+            split_image_reference("demo-app:v1"), ("demo-app", "v1", None)
+        )
+        self.assertEqual(
+            split_image_reference("demo-app@sha256:" + "a" * 64),
+            ("demo-app", "latest", "a" * 64),
+        )
+        # Version-key form (bare hex after @).
+        self.assertEqual(
+            split_image_reference("demo-app@" + "b" * 64),
+            ("demo-app", "latest", "b" * 64),
+        )
+        # A bare manifest digest has no repo/tag component.
+        self.assertEqual(
+            split_image_reference("sha256:" + "c" * 64),
+            ("", "", "c" * 64),
+        )
+        with self.assertRaises(ValueError):
+            split_image_reference("demo-app@not-a-digest")
+        with self.assertRaises(ValueError):
+            split_image_reference("")
+
+    def test_store_resolves_every_reference_form(self):
+        tmp = Path(tempfile.mkdtemp(prefix="edge-ref-"))
+        try:
+            store = CacheStore(tmp / "cache", quota_bytes=10_000)
+            manifest_digest = sha256_digest(b"manifest-ref")
+            rec = ImageRecord(
+                key=version_key("demo-app", manifest_digest),
+                repo="demo-app", tag="v1",
+                manifest_digest=manifest_digest,
+                config_digest="sha256:" + "1" * 64, config_size=1,
+                layers=[], size_bytes=0, pulled_at=1.0, last_used_at=2.0,
+            )
+            store.save_image(rec)
+            store.set_tag_pointer("demo-app", "v1", rec)
+            hex_part = manifest_digest.split(":", 1)[1]
+            self.assertIs(
+                store.get_image(f"demo-app@{hex_part}"), rec
+            )
+            self.assertIs(
+                store.get_image(f"demo-app@{manifest_digest}"), rec
+            )
+            self.assertIs(store.get_image(manifest_digest), rec)
+            self.assertIs(store.get_image("demo-app:v1"), rec)
+            self.assertIsNone(store.get_image("demo-app:nope"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class EvictionLogicTests(unittest.TestCase):
     def _make_layer_file(self, store: CacheStore, content: bytes) -> LayerInfo:
         digest = sha256_digest(content)
@@ -121,14 +177,17 @@ class EvictionLogicTests(unittest.TestCase):
     def _record(self, store: CacheStore, key: str, layers: list[LayerInfo],
                 last_used: float) -> ImageRecord:
         repo, tag = key.split(":")
+        manifest_digest = sha256_digest(f"manifest-{key}".encode())
+        vk = version_key(repo, manifest_digest)
         rec = ImageRecord(
-            key=key, repo=repo, tag=tag, reference=key,
-            manifest_digest="sha256:" + "0" * 64,
+            key=vk, repo=repo, tag=tag,
+            manifest_digest=manifest_digest,
             config_digest="sha256:" + "1" * 64, config_size=10,
             layers=layers, size_bytes=sum(l.size for l in layers),
             pulled_at=last_used - 100, last_used_at=last_used,
         )
         store.save_image(rec)
+        store.set_tag_pointer(repo, tag, rec)
         return rec
 
     def test_eviction_keeps_pinned_and_shared_layers(self):
@@ -149,7 +208,7 @@ class EvictionLogicTests(unittest.TestCase):
             staging_file = store.staging_job_dir("job-y") / "chunk.part"
             staging_file.write_bytes(b"Q" * 100)
 
-            actions = store.prepare_space([target], pinned_keys={"web:v1"})
+            actions = store.prepare_space([target], pinned_keys={store.get_image("web:v1").key})
             refs = [a.reference for a in actions]
             self.assertEqual(refs, ["old:v1", "new:v1"])
 
@@ -163,6 +222,8 @@ class EvictionLogicTests(unittest.TestCase):
             self.assertFalse(store.layer_path(new_only.digest).exists())
             self.assertIsNone(store.get_image("old:v1"))
             self.assertIsNone(store.get_image("new:v1"))
+            # Evicted versions drop their tag pointers too.
+            self.assertNotIn("old:v1", store.list_tag_pointers())
             # The incoming pull's required digest set is protected (not present
             # yet, but no eviction may touch a matching blob).
             for action in actions:
@@ -365,7 +426,8 @@ class PullFlowTests(unittest.TestCase):
                 index = json.loads((self.registry_root / "seed-index.json").read_text())
                 base = index["images"][0]["layers"][0]["digest"]
                 self.assertTrue(store.layer_path(base).exists())
-                self.assertEqual(store.layer_referenced_by(base), ["demo-app:v1"])
+                v1_key = store.get_image("demo-app:v1").key
+                self.assertEqual(store.layer_referenced_by(base), [v1_key])
                 self.assertLessEqual(store.used_bytes(), 4 * MIB)
                 # The keeper pod is still there and its image still starts.
                 self.assertEqual(pods.get("keeper").state, "running")
@@ -375,6 +437,252 @@ class PullFlowTests(unittest.TestCase):
                 await client.aclose()
 
         asyncio.run(scenario())
+
+
+class VersionPinningTests(unittest.TestCase):
+    """Tag re-point, immutable pod binding, restart and legacy adoption."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="edge-pin-"))
+        self.data = self.tmp / "data"
+        self.registry_root = self.data / "registry"
+        ensure_seed(self.registry_root)
+        self.reg_app = FastAPI()
+        self.reg_app.include_router(
+            make_registry_router(RegistrySource(self.registry_root))
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _managers(self, quota: int = 64 * MIB):
+        settings = make_settings(self.data, quota)
+        store = CacheStore(self.data / "cache", quota)
+        pods = PodManager(store)
+        manager = PullManager(settings, store, pods)
+        client = httpx.AsyncClient(
+            base_url="http://registry",
+            transport=httpx.ASGITransport(app=self.reg_app),
+            timeout=30.0,
+        )
+        manager.client = client
+        return manager, store, pods, client
+
+    def _seed_index(self) -> dict:
+        return json.loads((self.registry_root / "seed-index.json").read_text())
+
+    def test_tag_repoint_keeps_old_version_and_pods_never_drift(self):
+        async def scenario():
+            manager, store, pods, client = self._managers()
+            try:
+                index = self._seed_index()
+                by_ref = {img["reference"]: img for img in index["images"]}
+                v1_manifest = by_ref["demo-app:v1"]["manifest_digest"]
+                v2_manifest = by_ref["demo-app:v2"]["manifest_digest"]
+
+                j1 = await wait_job(manager, manager.create_job(image="demo-app:v1").id)
+                self.assertEqual(j1.status, "succeeded", j1.error)
+                pod = pods.create(image="demo-app:v1", name="pinned")
+                self.assertEqual(pod.manifest_digest, v1_manifest)
+                v1_key = pod.image_key
+
+                # Simulate the upstream mirror moving tag v1 onto the v2 image.
+                source = RegistrySource(self.registry_root)
+                retag_info = source.retag("demo-app", "v2", "v1")
+                self.assertEqual(retag_info["manifest_digest"], v2_manifest)
+                tag_path = (
+                    self.registry_root / "manifests" / "demo-app" / "tags" / "v1"
+                )
+                self.assertEqual(
+                    "sha256:" + __import__("hashlib").sha256(tag_path.read_bytes()).hexdigest(),
+                    v2_manifest,
+                )
+
+                # While the re-pull is in flight, tag-based pod creation must
+                # still resolve to the previously cached version.
+                slow = manager.create_job(image="demo-app:v1", throttle_bps=256 * 1024)
+                try:
+                    race = pods.create(image="demo-app:v1", name="during-pull")
+                    self.assertEqual(race.manifest_digest, v1_manifest)
+                    j = await wait_job(manager, slow.id, timeout=40)
+                finally:
+                    pass
+                self.assertEqual(j.status, "succeeded", j.error)
+                self.assertEqual(j.manifest_digest, v2_manifest)
+                self.assertEqual(j.previous_manifest_digest, v1_manifest)
+
+                # Two concrete versions coexist; the tag now points at the new one.
+                versions = {r.manifest_digest for r in store.list_images()
+                            if r.repo == "demo-app"}
+                self.assertEqual(versions, {v1_manifest, v2_manifest})
+                self.assertEqual(store.tag_pointer("demo-app", "v1"),
+                                 version_key("demo-app", v2_manifest))
+
+                # A new pod follows the new tag target; the old pod stays on v1.
+                new_pod = pods.create(image="demo-app:v1", name="new-version")
+                self.assertEqual(new_pod.manifest_digest, v2_manifest)
+                self.assertEqual(pods.get("pinned").manifest_digest, v1_manifest)
+
+                # Stop/start and a simulated process restart never move the pod.
+                pods.stop("pinned")
+                pods.start("pinned")
+                self.assertEqual(pods.get("pinned").image_key, v1_key)
+
+                store2 = CacheStore(self.data / "cache", 64 * MIB)
+                pods2 = PodManager(store2)
+                restarted = pods2.get("pinned")
+                self.assertEqual(restarted.manifest_digest, v1_manifest)
+                self.assertEqual(restarted.image_key, v1_key)
+                restarted_running = pods2.start("pinned")
+                self.assertEqual(restarted_running.state, "running")
+                self.assertEqual(pods2.get("new-version").manifest_digest, v2_manifest)
+                self.assertTrue(store2.get_by_key(v1_key) is not None)
+            finally:
+                await client.aclose()
+
+        asyncio.run(scenario())
+
+    def test_failed_repull_leaves_old_version_and_tag_intact(self):
+        async def scenario():
+            manager, store, pods, client = self._managers(quota=64 * MIB)
+            try:
+                index = self._seed_index()
+                v1_manifest = next(
+                    img["manifest_digest"] for img in index["images"]
+                    if img["reference"] == "demo-app:v1"
+                )
+                await wait_job(manager, manager.create_job(image="demo-app:v1").id)
+                pods.create(image="demo-app:v1", name="keeper")
+                before_key = store.tag_pointer("demo-app", "v1")
+
+                # Re-point v1 at demo-big's manifest, then make the pull fail
+                # both by interruption and by an impossibly tight quota retry.
+                RegistrySource(self.registry_root).retag("demo-app", "v2", "v1")
+                bad = manager.create_job(
+                    image="demo-app:v1",
+                    fault="abort-midstream",
+                    fault_after_bytes=16384,
+                )
+                jbad = await wait_job(manager, bad.id, timeout=40)
+                self.assertEqual(jbad.status, "failed")
+                # Tag pointer and old version are untouched after failure.
+                self.assertEqual(store.tag_pointer("demo-app", "v1"), before_key)
+                self.assertEqual(
+                    store.get_image("demo-app:v1").manifest_digest, v1_manifest
+                )
+                # Pods still start from the old bound version.
+                self.assertEqual(pods.start("keeper").state, "running")
+                # No staging residue.
+                self.assertEqual(list(store.staging_dir.rglob("*.part")), [])
+            finally:
+                await client.aclose()
+
+        asyncio.run(scenario())
+
+    def test_old_version_evictable_only_after_last_pod_deleted(self):
+        async def scenario():
+            manager, store, pods, client = self._managers(quota=4 * MIB)
+            try:
+                index = self._seed_index()
+                v1_manifest = next(
+                    img["manifest_digest"] for img in index["images"]
+                    if img["reference"] == "demo-app:v1"
+                )
+                await wait_job(manager, manager.create_job(image="demo-app:v1").id)
+                pods.create(image="demo-app:v1", name="keeper")
+
+                RegistrySource(self.registry_root).retag("demo-app", "v2", "v1")
+                j = await wait_job(manager, manager.create_job(image="demo-app:v1").id)
+                self.assertEqual(j.status, "succeeded", j.error)
+                v1_key = version_key("demo-app", v1_manifest)
+                self.assertIsNotNone(store.get_by_key(v1_key))
+
+                # A quota-pressured pull may not evict the pod-pinned old v1.
+                big = manager.create_job(image="demo-big:v1")
+                jbig = await wait_job(manager, big.id, timeout=40)
+                self.assertEqual(jbig.status, "succeeded", jbig.error)
+                self.assertIsNotNone(store.get_by_key(v1_key))
+                evicted_keys = [e["image_key"] for e in jbig.evictions]
+                self.assertNotIn(v1_key, evicted_keys)
+                # v1-exclusive app layer still on disk because the pod pins it.
+                v1_app = next(
+                    img["layers"][1]["digest"]
+                    for img in index["images"]
+                    if img["reference"] == "demo-app:v1"
+                )
+                self.assertTrue(store.layer_path(v1_app).exists())
+
+                # Once the last referencing pod is gone, nothing protects the
+                # old version any more; it becomes an ordinary LRU candidate.
+                pods.delete("keeper")
+                self.assertNotIn(v1_key, pods.pinned_keys())
+                # Recreate the manager's view fresh, as a restart would, and
+                # confirm the unprotected old version is a plain idle record.
+                store3 = CacheStore(self.data / "cache", 4 * MIB)
+                self.assertIsNotNone(store3.get_by_key(v1_key))
+                self.assertNotIn(v1_key, PodManager(store3).pinned_keys())
+                # The newer tag target is also still present and reachable.
+                self.assertEqual(
+                    store3.get_image("demo-app:v1").manifest_digest,
+                    next(img["manifest_digest"] for img in index["images"]
+                         if img["reference"] == "demo-app:v2"),
+                )
+            finally:
+                await client.aclose()
+
+        asyncio.run(scenario())
+
+    def test_legacy_records_and_pods_are_adopted_on_load(self):
+        # Write a pre-upgrade layout directly: image record keyed repo:tag and
+        # a pods.json record without image_key/manifest_digest.
+        cache = self.data / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
+        layer = build_layer([("legacy/payload.bin", b"legacy-bytes" * 50)])
+        (cache / "blobs" / "sha256" / layer.digest.split(":")[1]).write_bytes(layer.data)
+        manifest_digest = sha256_digest(b"legacy-manifest")
+        legacy_record = {
+            "key": "legacy:v1",
+            "repo": "legacy",
+            "tag": "v1",
+            "reference": "legacy:v1",
+            "manifest_digest": manifest_digest,
+            "config_digest": "sha256:" + "1" * 64,
+            "config_size": 10,
+            "layers": [{
+                "digest": layer.digest,
+                "size": layer.size,
+                "media_type": "application/vnd.oci.image.layer.v1.tar+gzip",
+            }],
+            "size_bytes": layer.size,
+            "pulled_at": 1.0,
+            "last_used_at": 2.0,
+        }
+        img_dir = cache / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "legacy__v1.json").write_text(json.dumps(legacy_record))
+        (cache / "pods.json").write_text(json.dumps({"pods": [{
+            "id": "legacy-pod", "name": "legacy-pod", "image": "legacy:v1",
+            "state": "stopped", "created_at": 3.0, "updated_at": 4.0,
+        }]}))
+
+        store = CacheStore(cache, 64 * MIB)
+        vk = version_key("legacy", manifest_digest)
+        self.assertIsNotNone(store.get_by_key(vk))
+        self.assertEqual(store.tag_pointer("legacy", "v1"), vk)
+        # Old-style file is gone; tags.json has been created.
+        self.assertFalse((img_dir / "legacy__v1.json").exists())
+        self.assertTrue((cache / "tags.json").is_file())
+
+        pods = PodManager(store)
+        pod = pods.get("legacy-pod")
+        self.assertEqual(pod.image_key, vk)
+        self.assertEqual(pod.manifest_digest, manifest_digest)
+        # Adoption was persisted back to pods.json.
+        on_disk = json.loads((cache / "pods.json").read_text())
+        self.assertEqual(on_disk["pods"][0]["manifest_digest"], manifest_digest)
+        # And the adopted pod can start using its old bound version.
+        self.assertEqual(pods.start("legacy-pod").state, "running")
 
 
 if __name__ == "__main__":

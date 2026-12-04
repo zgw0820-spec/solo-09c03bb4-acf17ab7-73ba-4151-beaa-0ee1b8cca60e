@@ -81,7 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(make_registry_router(source))
-    app.include_router(make_api_router(settings, store, pods, pulls))
+    app.include_router(make_api_router(settings, store, pods, pulls, source))
 
     @app.get("/", tags=["meta"])
     async def root() -> dict:

@@ -194,3 +194,57 @@ curl -sS -i -X POST http://127.0.0.1:8080/api/v1/pods \
 无 Pod 镜像仍放不下，job 会以 `failed / INSUFFICIENT_SPACE` 结束，错误体含
 `quota_bytes / used_bytes / needed_bytes / shortfall_bytes / evicted`。
 `tests/test_unit.py::test_insufficient_space_job_fails_with_code` 覆盖该路径。
+
+## 7. 标签改指：Pod 钉住创建时的清单，停启/重启都不换版
+
+这一场景演示上游镜像源把同一个标签指到另一份 manifest 后，节点上的版本
+共存、Pod 绑定与失败保护。`scripts/demo.py` 的 Scenario E 是带断言的同款流程。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/v1/admin/reset >/dev/null
+
+# 拉 demo-app:v1 并创建 Pod；响应里直接带绑定的 manifest 摘要
+curl -sS -X POST http://127.0.0.1:8080/api/v1/images/pull -H 'Content-Type: application/json' \
+  -d '{"image":"demo-app:v1"}' >/dev/null          # 自行轮询至 succeeded
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods -H 'Content-Type: application/json' \
+  -d '{"name":"pinned-v1","image":"demo-app:v1"}' | python3 -m json.tool
+# 关注字段: image_key=demo-app@<hex>、manifest_digest、bound_image.still_cached
+
+# 模拟上游把标签 v1 改指到 v2 的 manifest（内置源管理端点，缓存层不参与）
+curl -sS -X POST http://127.0.0.1:8080/api/v1/admin/registry/retag \
+  -H 'Content-Type: application/json' \
+  -d '{"repo":"demo-app","source_ref":"v2","target_tag":"v1"}' | python3 -m json.tool
+
+# 重拉：新版本与旧版本并存，job 报告 previous_manifest_digest -> 新摘要
+RE=$(curl -sS -X POST http://127.0.0.1:8080/api/v1/images/pull \
+  -H 'Content-Type: application/json' -d '{"image":"demo-app:v1"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["job"]["id"])')
+curl -sS http://127.0.0.1:8080/api/v1/pulls/$RE | python3 -m json.tool
+# already_cached=false, previous_manifest_digest=<旧 v1 摘要>, manifest_digest=<v2 摘要>
+
+# 缓存里同一标签下有两个版本；tag_current=true 的只有一个（新版）
+curl -sS http://127.0.0.1:8080/api/v1/images | python3 -m json.tool
+
+# 旧 Pod 停启后仍是旧摘要；新建 Pod 才用新版
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods/pinned-v1/stop >/dev/null
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods/pinned-v1/start | python3 -m json.tool
+# manifest_digest 不变；bound_image.tag_pointer_current=false（标签已漂移）
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods -H 'Content-Type: application/json' \
+  -d '{"name":"pinned-new","image":"demo-app:v1"}'   # 绑定新摘要
+
+# 断传的改指重拉：标签指针与旧版本保持不变，旧 Pod 照常启动
+curl -sS -X POST http://127.0.0.1:8080/api/v1/admin/registry/retag \
+  -H 'Content-Type: application/json' \
+  -d '{"repo":"demo-app","source_ref":"sha256:<demo-big 的 manifest 摘要>",
+       "target_tag":"v3"}'
+curl -sS -X POST http://127.0.0.1:8080/api/v1/images/pull -H 'Content-Type: application/json' \
+  -d '{"image":"demo-app:v3","fault":"abort-midstream","fault_after_bytes":16384}'
+# -> failed（DOWNLOAD_INTERRUPTED 或 INSUFFICIENT_SPACE）；
+#    GET /api/v1/images/demo-app:v1 仍是改指前的版本，staging_bytes 回到 0
+```
+
+重启持久性：杀掉服务后用同一数据卷（Compose 命名卷 `edge-cache-data`）重新
+`docker compose up`，`GET /api/v1/pods/pinned-v1` 仍返回原绑定摘要且可
+stop/start；旧版镜像记录与共享层文件都还在。旧版数据卷（版本化改造前写入的
+`repo:tag` 记录与无摘要 Pod）在首次启动时自动迁移，旧 Pod 认领升级前本机
+缓存的同标签清单。

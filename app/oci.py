@@ -188,11 +188,82 @@ def parse_reference(reference: str) -> tuple[str, str]:
 
 
 def reference_key(reference: str) -> str:
-    """Canonical ``repo:tag`` key used for image records."""
+    """Canonical ``repo:tag`` key used for tag-index lookups."""
     repo, tag = parse_reference(reference)
     return f"{repo}:{tag}"
 
 
+def digest_hex_or_none(reference: str) -> str | None:
+    """Return the hex part when ``reference`` is a ``sha256:<hex>`` digest."""
+    if not reference or ":" not in reference:
+        return None
+    alg, hex_part = reference.split(":", 1)
+    if alg != "sha256" or not hex_part:
+        return None
+    return hex_part
+
+
+def split_image_reference(reference: str) -> tuple[str, str, str | None]:
+    """Split an image reference into ``(repo, tag, digest_hex | None)``.
+
+    Accepts both tag references (``demo-app:v1``) and digest references
+    (``demo-app@sha256:ab12...`` / a bare ``sha256:ab12...``).
+    """
+    ref = (reference or "").strip()
+    if not ref:
+        raise ValueError("empty image reference")
+
+    # A bare manifest digest (``sha256:<hex>``) with no name component.
+    if "@" not in ref and "/" not in ref and ref.startswith("sha256:"):
+        return "", "", digest_hex(ref)
+
+    digest_hex_value: str | None = None
+    if "@" in ref:
+        name_part, digest_part = ref.rsplit("@", 1)
+        if digest_part.startswith("sha256:"):
+            digest_hex_value = digest_hex(digest_part)
+        elif all(c in "0123456789abcdefABCDEF" for c in digest_part) and digest_part:
+            # Version keys are encoded as ``repo@<hex>`` (no algorithm prefix).
+            digest_hex_value = digest_part.lower()
+        else:
+            raise ValueError(f"invalid digest in reference: {reference!r}")
+        ref = name_part
+
+    # A bare digest reference has no repo/tag component.
+    if not ref:
+        return "", "", digest_hex_value
+
+    # Strip an optional registry host[:port] prefix.
+    if "/" in ref:
+        first_segment = ref.split("/", 1)[0]
+        looks_like_host = (
+            "." in first_segment
+            or ":" in first_segment
+            or first_segment in {"localhost", "registry", "registry.local"}
+        )
+        if looks_like_host:
+            ref = ref.split("/", 1)[1]
+
+    if ":" in ref:
+        repo, tag = ref.rsplit(":", 1)
+        if not repo or not tag:
+            raise ValueError(f"invalid image reference: {reference!r}")
+        return repo, tag, digest_hex_value
+    return ref, "latest", digest_hex_value
+
+
+def version_key(repo: str, manifest_digest: str) -> str:
+    """Content-addressed key of one concrete image version record."""
+    return f"{repo}@{digest_hex(manifest_digest)}"
+
+
+def version_key_digest(key: str) -> str:
+    """Manifest ``sha256:...`` digest encoded in a version key."""
+    if "@" not in key:
+        raise ValueError(f"not a version key: {key!r}")
+    return "sha256:" + key.rsplit("@", 1)[1]
+
+
 def safe_filename(key: str) -> str:
-    """Turn a ``repo:tag`` key into a filesystem-safe file stem."""
-    return key.replace("/", "__").replace(":", "__")
+    """Turn a key into a filesystem-safe file stem."""
+    return key.replace("/", "__").replace(":", "__").replace("@", "__AT__")

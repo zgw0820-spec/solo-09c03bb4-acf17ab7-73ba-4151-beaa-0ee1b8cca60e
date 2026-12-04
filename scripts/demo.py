@@ -16,6 +16,10 @@ http://127.0.0.1:8080, i.e. the Docker Compose published port):
                              pod-free LRU image demo-app:v2 is evicted; the
                              pod-pinned demo-app:v1, demo-extra and the shared
                              base layer survive.
+  E. Tag re-point .......... re-point the upstream demo-app:v1 tag at the v2
+                             manifest; re-pull; the old pod stays pinned to its
+                             creation-time digest, new pods follow the new tag,
+                             and a failed re-pull leaves the old version live.
 
 The script prints the equivalent curl request for every step and asserts the
 key invariants.  It is stdlib-only so it runs with system Python 3.
@@ -137,6 +141,23 @@ def pull(image: str, **opts: Any) -> dict:
     return wait_job(job_id)
 
 
+def retag(repo: str, source_ref: str, target_tag: str) -> dict:
+    payload = {"repo": repo, "source_ref": source_ref, "target_tag": target_tag}
+    curl_line("POST", "/api/v1/admin/registry/retag", payload)
+    status, body = call("POST", "/api/v1/admin/registry/retag", payload)
+    if status != 200:
+        raise RuntimeError(f"retag rejected: HTTP {status} {body}")
+    return body
+
+
+def seed_digest(reference: str) -> str:
+    _status, source = call("GET", "/api/v1/source")
+    for image in source.get("seed", {}).get("images", []):
+        if image["reference"] == reference:
+            return image["manifest_digest"]
+    raise KeyError(reference)
+
+
 def main() -> int:
     cprint(f"Edge Image Cache demo against {BASE_URL}")
 
@@ -191,9 +212,9 @@ def main() -> int:
     status, layers = call("GET", "/api/v1/layers")
     layer_by_digest = {item["digest"]: item for item in layers["layers"]}
     shared_info = layer_by_digest.get(shared_digest) if shared_digest else None
-    check("shared layer is one physical file referenced by both images",
-          shared_info is not None
-          and set(shared_info["referenced_by"]) == {"demo-app:v1", "demo-app:v2"},
+    check("shared layer is one physical file referenced by both versions",
+          shared_info is not None and len(shared_info["referenced_by"]) == 2
+          and all(v.startswith("demo-app@") for v in shared_info["referenced_by"]),
           shared_info)
 
     status, usage = call("GET", "/api/v1/usage")
@@ -330,8 +351,9 @@ def main() -> int:
         if img["reference"] == "demo-app:v1":
             base_digest = img["layers"][0]["digest"]
     base_info = next((l for l in layers["layers"] if l["digest"] == base_digest), None)
-    check("shared base layer survives and is referenced only by pinned v1",
-          base_info is not None and base_info["referenced_by"] == ["demo-app:v1"],
+    check("shared base layer survives and is referenced only by the pinned v1 version",
+          base_info is not None and len(base_info["referenced_by"]) == 1
+          and base_info["referenced_by"][0].startswith("demo-app@"),
           base_info)
     app2_digest = None
     status, manifest = call("GET", "/v2/demo-app/manifests/v2")
@@ -352,6 +374,83 @@ def main() -> int:
     check("pod on evicted image is rejected",
           status == 409 and denied.get("error", {}).get("code") == "IMAGE_NOT_AVAILABLE",
           (status, denied))
+
+    # ============================================================ Scenario E
+    header("SCENARIO E - Tag re-point: pods stay bound to their creation digest")
+    reset()
+    v1_digest = seed_digest("demo-app:v1")
+    v2_digest = seed_digest("demo-app:v2")
+
+    step("pull demo-app:v1 and start a Pod bound to that exact manifest")
+    j1 = pull("demo-app:v1")
+    check("E: v1 pull succeeded", j1["status"] == "succeeded", j1.get("error"))
+    curl_line("POST", "/api/v1/pods", {"name": "pinned-v1", "image": "demo-app:v1"})
+    status, pod_old = call("POST", "/api/v1/pods",
+                           {"name": "pinned-v1", "image": "demo-app:v1"})
+    check("pod binds the v1 manifest digest",
+          status == 201 and pod_old.get("manifest_digest") == v1_digest,
+          (status, pod_old))
+
+    step("simulate the upstream mirror re-pointing tag v1 at the v2 manifest")
+    info = retag("demo-app", "v2", "v1")
+    check("registry tag v1 now resolves to the v2 digest",
+          info.get("manifest_digest") == v2_digest, info)
+    status, manifest = call("GET", "/v2/demo-app/manifests/v1")
+    check("served manifest under v1 is the v2 content",
+          status == 200 and manifest is not None)
+
+    step("re-pull demo-app:v1; new version lands beside the old one")
+    j_re = pull("demo-app:v1")
+    check("re-pull succeeds with new digest",
+          j_re["status"] == "succeeded"
+          and j_re.get("manifest_digest") == v2_digest
+          and j_re.get("previous_manifest_digest") == v1_digest,
+          j_re.get("error"))
+
+    status, images = call("GET", "/api/v1/images")
+    v1_versions = [i for i in images["images"]
+                   if i["repo"] == "demo-app" and i["tag"] == "v1"]
+    check("both v1 and v2 content versions coexist in the cache",
+          len(v1_versions) == 2
+          and {i["manifest_digest"] for i in v1_versions} == {v1_digest, v2_digest},
+          v1_versions)
+    current = [i for i in v1_versions if i.get("tag_current")]
+    check("the tag pointer marks exactly one current version (v2)",
+          len(current) == 1 and current[0]["manifest_digest"] == v2_digest, current)
+
+    step("old pod never drifts; stop/start keeps the bound digest")
+    status, stopped = call("POST", "/api/v1/pods/pinned-v1/stop")
+    check("pinned-v1 stops", status == 200 and stopped["state"] == "stopped")
+    status, started = call("POST", "/api/v1/pods/pinned-v1/start")
+    check("pinned-v1 restarts on the SAME v1 digest",
+          status == 200 and started["manifest_digest"] == v1_digest
+          and started["bound_image"]["tag_pointer_current"] is False,
+          started)
+
+    step("a new Pod created by tag now follows the new v2 digest")
+    curl_line("POST", "/api/v1/pods", {"name": "pinned-new", "image": "demo-app:v1"})
+    status, pod_new = call("POST", "/api/v1/pods",
+                           {"name": "pinned-new", "image": "demo-app:v1"})
+    check("new pod binds the v2 digest",
+          status == 201 and pod_new.get("manifest_digest") == v2_digest,
+          (status, pod_new))
+
+    step("a failed pull of another re-pointed tag changes nothing existing")
+    big_digest = seed_digest("demo-big:v1")
+    retag("demo-app", big_digest, "v3")
+    j_bad = pull("demo-app:v3", fault="abort-midstream", fault_after_bytes=16384)
+    check("v3 faulty pull fails (interrupted or insufficient space)",
+          j_bad["status"] == "failed"
+          and (j_bad.get("error") or {}).get("code") in {
+              "DOWNLOAD_INTERRUPTED", "DIGEST_MISMATCH",
+              "SOURCE_ERROR", "INSUFFICIENT_SPACE"},
+          j_bad)
+    status, detail = call("GET", "/api/v1/pods/pinned-v1")
+    check("pinned-v1 still serves its original v1 digest",
+          status == 200 and detail["manifest_digest"] == v1_digest, detail)
+    status, usage = call("GET", "/api/v1/usage")
+    check("no staging bytes survive the failed pull",
+          usage["staging_bytes"] == 0, usage)
 
     # ============================================================ summary
     header("DEMO SUMMARY")

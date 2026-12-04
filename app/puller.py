@@ -49,6 +49,7 @@ from .oci import (
     OCI_MANIFEST_MEDIA_TYPE,
     parse_reference,
     sha256_hex,
+    version_key,
 )
 from .pods import PodManager
 from .store import CacheStore, ImageRecord, LayerInfo
@@ -94,6 +95,12 @@ class PullJob:
     new_layers: list[str] = field(default_factory=list)
     evictions: list[dict[str, Any]] = field(default_factory=list)
     manifest_digest: str | None = None
+    #: Version key the pulled manifest resolves to (``repo@sha256:<hex>``).
+    version_key: str | None = None
+    #: True when this exact manifest digest was already fully cached.
+    already_cached: bool = False
+    #: Manifest digest the tag pointed at before this pull, if any.
+    previous_manifest_digest: str | None = None
     result_image: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
 
@@ -123,6 +130,9 @@ class PullJob:
             "new_layers": self.new_layers,
             "evictions": self.evictions,
             "manifest_digest": self.manifest_digest,
+            "version_key": self.version_key,
+            "already_cached": self.already_cached,
+            "previous_manifest_digest": self.previous_manifest_digest,
             "result_image": self.result_image,
             "error": self.error,
             "fault": self.fault,
@@ -207,71 +217,100 @@ class PullManager:
         try:
             layers, manifest_digest, config_digest = await self._resolve(job)
 
+            job.manifest_digest = manifest_digest
+            vk = version_key(job.repo, manifest_digest)
+            job.version_key = vk
+            existing = self.store.find_by_manifest(job.repo, manifest_digest)
+            previous = self.store.tag_pointer(job.repo, job.tag)
+            if previous is not None:
+                prev_record = self.store.get_by_key(previous)
+                if prev_record is not None:
+                    job.previous_manifest_digest = prev_record.manifest_digest
+
             job.layers_total = len(layers)
             job.bytes_total = sum(layer.size for layer in layers)
-            job.manifest_digest = manifest_digest
             job.reused_layers = [
                 layer.digest for layer in layers if self.store.layer_exists(layer.digest)
             ]
 
-            # Quota-aware eviction against pod pins + this pull's required set.
-            job.phase = "evicting"
-            actions = self.store.prepare_space(layers, self.pods.pinned_keys())
-            job.evictions = [action.to_dict() for action in actions]
-            if actions:
-                logger.info(
-                    "pull %s evicted %d image(s): %s",
-                    job.id,
-                    len(actions),
-                    [a.reference for a in actions],
+            if existing is not None:
+                # The exact manifest the tag now resolves to is already fully
+                # cached: no bytes move, no eviction; just (re)point the tag.
+                job.already_cached = True
+                job.layers_done = len(layers)
+                job.phase = "finalizing"
+                self.store.set_tag_pointer(job.repo, job.tag, existing)
+                self.store.touch_used(existing.key)
+                record = existing
+            else:
+                # Quota-aware eviction against pod pins + this pull's required
+                # set.  Pinned old versions are never evicted, so a failed or
+                # rejected pull always leaves the previous tag target intact.
+                job.phase = "evicting"
+                actions = self.store.prepare_space(
+                    layers, self.pods.pinned_keys()
                 )
+                job.evictions = [action.to_dict() for action in actions]
+                if actions:
+                    logger.info(
+                        "pull %s evicted %d idle version(s): %s",
+                        job.id,
+                        len(actions),
+                        [a.reference for a in actions],
+                    )
 
-            for index, layer in enumerate(layers):
-                if self.store.layer_exists(layer.digest):
-                    # Already present and content-addressed: reuse the real file.
+                for index, layer in enumerate(layers):
+                    if self.store.layer_exists(layer.digest):
+                        # Already present and content-addressed: reuse the file.
+                        job.layers_done = index + 1
+                        continue
+
+                    job.phase = "downloading"
+                    job.current_digest = layer.digest
+                    part_path = self.store.staging_part_path(job.id, layer.digest)
+                    await self._download_layer(job, layer, part_path)
+
+                    job.phase = "committing"
+                    self.store.commit_layer(part_path, layer.digest)
+                    newly_committed.append(layer.digest)
+                    job.new_layers.append(layer.digest)
                     job.layers_done = index + 1
-                    continue
+                    job.current_digest = None
 
-                job.phase = "downloading"
-                job.current_digest = layer.digest
-                part_path = self.store.staging_part_path(job.id, layer.digest)
-                await self._download_layer(job, layer, part_path)
-
-                job.phase = "committing"
-                self.store.commit_layer(part_path, layer.digest)
-                newly_committed.append(layer.digest)
-                job.new_layers.append(layer.digest)
-                job.layers_done = index + 1
-                job.current_digest = None
-
-            job.phase = "finalizing"
-            now = time.time()
-            record = ImageRecord(
-                key=job.reference,
-                repo=job.repo,
-                tag=job.tag,
-                reference=job.reference,
-                manifest_digest=manifest_digest,
-                config_digest=config_digest,
-                config_size=0,
-                layers=layers,
-                size_bytes=sum(layer.size for layer in layers),
-                pulled_at=now,
-                last_used_at=now,
-            )
-            self.store.save_image(record)
+                job.phase = "finalizing"
+                now = time.time()
+                record = ImageRecord(
+                    key=vk,
+                    repo=job.repo,
+                    tag=job.tag,
+                    manifest_digest=manifest_digest,
+                    config_digest=config_digest,
+                    config_size=0,
+                    layers=layers,
+                    size_bytes=sum(layer.size for layer in layers),
+                    pulled_at=now,
+                    last_used_at=now,
+                )
+                # Persist the complete new version first; only then move the
+                # tag pointer, so new pods cannot observe a half-written state.
+                self.store.save_image(record)
+                self.store.set_tag_pointer(job.repo, job.tag, record)
 
             job.status = "succeeded"
             job.phase = "done"
             job.finished_at = time.time()
             job.result_image = self._image_summary(record)
             logger.info(
-                "pull %s succeeded for %s (reused=%d new=%d evicted=%d)",
+                "pull %s succeeded for %s version %s (reused=%d new=%d "
+                "evicted=%d already_cached=%s previous=%s)",
                 job.id,
                 job.reference,
+                vk,
                 len(job.reused_layers),
                 len(job.new_layers),
                 len(job.evictions),
+                job.already_cached,
+                job.previous_manifest_digest,
             )
         except Exception as exc:  # noqa: BLE001 - every failure must roll back
             await self._rollback(job, newly_committed, staging_dir, exc)
@@ -474,7 +513,8 @@ class PullManager:
     @staticmethod
     def _image_summary(record: ImageRecord) -> dict[str, Any]:
         return {
-            "reference": record.reference,
+            "reference": record.display_reference,
+            "version_key": record.key,
             "manifest_digest": record.manifest_digest,
             "size_bytes": record.size_bytes,
             "layer_count": len(record.layers),

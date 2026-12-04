@@ -34,6 +34,14 @@ logger = logging.getLogger("edge-cache.registry")
 FAULT_ABORT = "abort-midstream"
 
 
+def _atomic_copy(src: Path, dest: Path) -> None:
+    """Copy bytes to ``dest`` via a temp file + atomic replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(src.read_bytes())
+    tmp.replace(dest)
+
+
 class RegistrySource:
     """Read-only view over the on-disk seed registry layout."""
 
@@ -68,6 +76,45 @@ class RegistrySource:
             return None
         path = self.blobs_dir / digest.split(":", 1)[1]
         return path if path.is_file() else None
+
+    def retag(self, repo: str, source_ref: str, target_tag: str) -> dict:
+        """Re-point ``repo:target_tag`` at the manifest behind ``source_ref``.
+
+        This simulates an upstream mirror moving a tag to another image.  The
+        source manifest is looked up by tag/``sha256:...`` digest inside
+        ``repo``; a digest lookup also searches the other seed repositories, so
+        a tag can be re-pointed at any manifest the source already serves.
+        The manifest is copied verbatim to the target tag path and the digest
+        store mirror is kept consistent.  Nothing in the cache layer changes --
+        the next pull is what observes the new pointer.
+        """
+        source_path = self.manifest_path(repo, source_ref)
+        if source_path is None and source_ref.startswith("sha256:"):
+            hex_part = source_ref.split(":", 1)[1]
+            candidates = list(
+                self.manifests_dir.glob(f"*/digests/sha256/{hex_part}")
+            )
+            if candidates:
+                source_path = candidates[0]
+        if source_path is None:
+            raise KeyError(f"source manifest {repo}:{source_ref} does not exist")
+        raw = source_path.read_bytes()
+        digest = "sha256:" + sha256_hex(raw)
+
+        tag_path = self.manifests_dir / repo / "tags" / target_tag
+        _atomic_copy(source_path, tag_path)
+
+        digest_path = (
+            self.manifests_dir / repo / "digests" / "sha256" / digest.split(":", 1)[1]
+        )
+        if not digest_path.exists():
+            _atomic_copy(source_path, digest_path)
+        return {
+            "repo": repo,
+            "tag": target_tag,
+            "source_ref": source_ref,
+            "manifest_digest": digest,
+        }
 
 
 def _opt_int(value: str | int | None) -> int | None:
